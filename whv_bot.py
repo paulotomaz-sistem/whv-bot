@@ -10,7 +10,7 @@ Comandos:
   /id               mostra seu ID e o ID do chat
   /parar            cancelar os alertas deste chat
 """
-import os, json, time, threading, html
+import os, json, time, threading, html, unicodedata
 from datetime import datetime, timezone, timedelta
 import requests
 from bs4 import BeautifulSoup
@@ -29,6 +29,10 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; WHVWatcher/1.0)"}
 # Acesso: IDs permitidos separados por vírgula. Vazio = aberto a todos.
 ALLOWED_CHATS = {x.strip() for x in os.getenv("ALLOWED_CHATS", "").split(",") if x.strip()}
 ALLOWED_USERS = {x.strip() for x in os.getenv("ALLOWED_USERS", "").split(",") if x.strip()}
+
+ADMINS = {x.strip() for x in os.getenv("ADMINS", "").split(",") if x.strip()}
+GRUPO_ID = os.getenv("GRUPO_ID", "").strip()   # grupo pago (o bot precisa ser admin para remover quem expirou)
+F_ACESSOS = os.path.join(DATA_DIR, "acessos.json")  # {user_id: {"ate": "YYYY-MM-DD"|None, "nome": str}}
 
 lock = threading.Lock()
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -166,9 +170,90 @@ AJUDA = ("🐨 <b>Koala Alerta</b>\nEu aviso quando o visto 462 (Work and Holida
 
 
 # ---------- lógica ----------
+def hoje():
+    return datetime.now(timezone(timedelta(hours=-3))).date()
+
+
+def acesso_ativo(user, acessos=None):
+    a = (acessos if acessos is not None else ler(F_ACESSOS)).get(user)
+    if not a: return False
+    return a.get("ate") is None or a["ate"] >= hoje().isoformat()
+
+
 def autorizado(chat, user):
-    if not ALLOWED_CHATS and not ALLOWED_USERS: return True
-    return chat in ALLOWED_CHATS or user in ALLOWED_USERS
+    acessos = ler(F_ACESSOS)
+    if not (ALLOWED_CHATS or ALLOWED_USERS or ADMINS or acessos):
+        return True  # nada configurado: bot aberto
+    return (user in ADMINS or user in ALLOWED_USERS or chat in ALLOWED_CHATS
+            or acesso_ativo(user, acessos))
+
+
+def admin_cmd(cmd, arg, chat, user):
+    """Comandos só para ADMINS. Retorna True se tratou."""
+    if cmd not in ("/liberar", "/remover", "/acessos"): return False
+    if user not in ADMINS:
+        enviar(chat, "⛔ Só administradores."); return True
+    acessos = ler(F_ACESSOS)
+    partes = arg.replace("@" + BOT_USER, "").split()
+    if cmd == "/acessos":
+        if not acessos:
+            enviar(chat, "Nenhum acesso liberado ainda."); return True
+        linhas = []
+        for uid, a in sorted(acessos.items(), key=lambda x: x[1].get("ate") or "9"):
+            ate = a.get("ate")
+            marca = "🟢" if acesso_ativo(uid, acessos) else "🔴"
+            linhas.append(f"{marca} <code>{uid}</code> {esc(a.get('nome',''))} – até {ate or 'sem limite'}")
+        enviar(chat, "👥 <b>Acessos</b>\n" + "\n".join(linhas)); return True
+    if not partes or not partes[0].lstrip("-").isdigit():
+        enviar(chat, "Use:\n/liberar ID [dias]  (padrão 30)\n/remover ID"); return True
+    uid = partes[0]
+    if cmd == "/liberar":
+        dias = int(partes[1]) if len(partes) > 1 and partes[1].isdigit() else 30
+        base = hoje()
+        atual = acessos.get(uid, {}).get("ate")
+        if atual and atual >= base.isoformat():
+            base = datetime.fromisoformat(atual).date()  # renova a partir do vencimento
+        ate = (base + timedelta(days=dias)).isoformat()
+        acessos[uid] = {"ate": ate, "nome": acessos.get(uid, {}).get("nome", ""), "avisado": False}
+        gravar(F_ACESSOS, acessos)
+        enviar(chat, f"✅ Acesso de <code>{uid}</code> liberado até <b>{ate}</b>.")
+        enviar(uid, f"✅ Seu acesso ao Koala Alerta está ativo até <b>{ate}</b>.\nMande /start para abrir o menu.")
+    else:
+        acessos.pop(uid, None); gravar(F_ACESSOS, acessos)
+        ass = ler(F_ASSIN); ass.pop(uid, None); gravar(F_ASSIN, ass)
+        enviar(chat, f"🛑 Acesso de <code>{uid}</code> removido.")
+        tirar_do_grupo(uid)
+    return True
+
+
+def tirar_do_grupo(uid):
+    if not GRUPO_ID: return
+    api("banChatMember", chat_id=GRUPO_ID, user_id=int(uid))
+    api("unbanChatMember", chat_id=GRUPO_ID, user_id=int(uid), only_if_banned=True)
+
+
+def vigiar_acessos():
+    """Avisa 3 dias antes do vencimento e remove quem expirou."""
+    while True:
+        try:
+            acessos = ler(F_ACESSOS)
+            mudou = False
+            for uid, a in list(acessos.items()):
+                ate = a.get("ate")
+                if not ate: continue
+                dias = (datetime.fromisoformat(ate).date() - hoje()).days
+                if dias < 0:
+                    acessos.pop(uid); mudou = True
+                    ass = ler(F_ASSIN); ass.pop(uid, None); gravar(F_ASSIN, ass)
+                    enviar(uid, "⌛ Seu acesso ao Koala Alerta expirou. Para renovar, fale com o administrador.")
+                    tirar_do_grupo(uid)
+                elif dias <= 3 and not a.get("avisado"):
+                    a["avisado"] = True; mudou = True
+                    enviar(uid, f"⏰ Seu acesso vence em {dias} dia(s) ({ate}). Fale com o administrador para renovar.")
+            if mudou: gravar(F_ACESSOS, acessos)
+        except Exception as e:
+            print("vigiar_acessos:", e)
+        time.sleep(3600)
 
 
 def achar_pais(texto, conhecidos):
@@ -179,7 +264,177 @@ def achar_pais(texto, conhecidos):
     return None
 
 
+# ---------- menu com botões (individual: cada pessoa vê só o seu) ----------
+BOT_USER = os.getenv("BOT_USERNAME", "koalaalerta_whv_bot")
+POR_PAGINA = 10
+
+
+def api(metodo, **dados):
+    try:
+        return requests.post(f"{API}/{metodo}", json=dados, timeout=15).json()
+    except Exception as e:
+        print(metodo, "erro:", e)
+        return {}
+
+
+def teclado(linhas):
+    return {"inline_keyboard": linhas}
+
+
+def btn(texto, dado=None, url=None):
+    return {"text": texto, "url": url} if url else {"text": texto, "callback_data": dado}
+
+
+def enviar_menu(chat, msg, kb):
+    api("sendMessage", chat_id=chat, text=msg, parse_mode="HTML",
+        disable_web_page_preview=True, reply_markup=kb)
+
+
+def editar(chat, mid, msg, kb):
+    r = api("editMessageText", chat_id=chat, message_id=mid, text=msg, parse_mode="HTML",
+            disable_web_page_preview=True, reply_markup=kb)
+    if not r.get("ok") and "not modified" not in str(r):
+        enviar_menu(chat, msg, kb)
+
+
+MENU_TXT = "🐨 <b>Koala Alerta</b>\nAvisos do visto 462 (Work and Holiday).\nEscolha uma opção:"
+MENU_KB = teclado([
+    [btn("🔔 Acompanhar país", "pl:0"), btn("⭐ Meus países", "my")],
+    [btn("📋 Status geral", "all"), btn("🛑 Parar alertas", "stop")],
+])
+VOLTAR = [btn("🏠 Menu", "m")]
+
+
+def tela_paises(estado, seguindo, pag):
+    nomes = sorted(estado.keys(), key=lambda p: unicodedata.normalize('NFD', nome(p)).lower())
+    total = max(1, -(-len(nomes) // POR_PAGINA))
+    pag = max(0, min(pag, total - 1))
+    fatia = nomes[pag * POR_PAGINA:(pag + 1) * POR_PAGINA]
+    linhas, par = [], []
+    for p in fatia:
+        marca = "✅ " if p in seguindo else ""
+        par.append(btn(f"{marca}{EMOJI.get(estado[p], '⚪')} {nome(p)}", f"c:{p}"))
+        if len(par) == 2:
+            linhas.append(par); par = []
+    if par: linhas.append(par)
+    nav = []
+    if pag > 0: nav.append(btn("⬅️", f"pl:{pag-1}"))
+    nav.append(btn(f"{pag+1}/{total}", "noop"))
+    if pag < total - 1: nav.append(btn("➡️", f"pl:{pag+1}"))
+    linhas.append(nav)
+    linhas.append(VOLTAR)
+    txt = "🔔 <b>Escolha o país</b>\nToque para ver o status e ativar o alerta.\n✅ = você já acompanha"
+    return txt, teclado(linhas)
+
+
+def tela_pais(p, estado, caps, seguindo):
+    if p in seguindo:
+        acao = btn("🔕 Deixar de acompanhar", f"t:{p}")
+    else:
+        acao = btn("🔔 Acompanhar este país", f"t:{p}")
+    return bloco_pais(p, estado.get(p, "?"), caps.get(p)) + "\n\n" + NOTA, \
+        teclado([[acao], [btn("⬅️ Países", "pl:0"), btn("🏠 Menu", "m")]])
+
+
+def callback(q):
+    cb_id = q["id"]
+    m = q.get("message") or {}
+    chat = str(m.get("chat", {}).get("id", ""))
+    mid = m.get("message_id")
+    user = str(q.get("from", {}).get("id", ""))
+    dado = q.get("data", "")
+    if not autorizado(chat, user):
+        api("answerCallbackQuery", callback_query_id=cb_id, text="🔒 Bot privado", show_alert=True)
+        return
+    ass, estado, caps = ler(F_ASSIN), ler(F_ESTADO), ler(F_CAPS)
+    seguindo = ass.get(chat, [])
+    aviso = None
+    if dado == "m":
+        editar(chat, mid, MENU_TXT, MENU_KB)
+    elif dado == "all":
+        editar(chat, mid, msg_lista(estado, caps), teclado([VOLTAR]))
+    elif dado == "my":
+        if not seguindo:
+            editar(chat, mid, "⭐ Você ainda não acompanha nenhum país.", teclado([[btn("🔔 Acompanhar país", "pl:0")], VOLTAR]))
+        else:
+            linhas = [[btn(f"{EMOJI.get(estado.get(p), '⚪')} {nome(p)}", f"c:{p}")] for p in seguindo]
+            editar(chat, mid, msg_status(seguindo, estado, caps), teclado(linhas + [VOLTAR]))
+    elif dado.startswith("pl:"):
+        if not estado:
+            aviso = "Ainda sem dados. Tente em 1 minuto."
+        else:
+            txt, kb = tela_paises(estado, seguindo, int(dado[3:] or 0))
+            editar(chat, mid, txt, kb)
+    elif dado.startswith("c:"):
+        txt, kb = tela_pais(dado[2:], estado, caps, seguindo)
+        editar(chat, mid, txt, kb)
+    elif dado.startswith("t:"):
+        p = dado[2:]
+        if p in seguindo:
+            seguindo.remove(p); aviso = f"🔕 Parou de acompanhar {nome(p)}"
+        else:
+            seguindo.append(p); aviso = f"🔔 Vou avisar quando {nome(p)} abrir"
+        if seguindo: ass[chat] = seguindo
+        else: ass.pop(chat, None)
+        gravar(F_ASSIN, ass)
+        txt, kb = tela_pais(p, estado, caps, seguindo)
+        editar(chat, mid, txt, kb)
+    elif dado == "stop":
+        ass.pop(chat, None); gravar(F_ASSIN, ass)
+        aviso = "🛑 Alertas cancelados"
+        editar(chat, mid, MENU_TXT, MENU_KB)
+    api("answerCallbackQuery", callback_query_id=cb_id, **({"text": aviso} if aviso else {}))
+
+
+def mensagem(m):
+    txt = (m.get("text") or "").strip()
+    chat = str(m.get("chat", {}).get("id", ""))
+    if not txt or not chat: return
+    tipo = m.get("chat", {}).get("type")
+    user = str(m.get("from", {}).get("id", ""))
+    cmd, _, arg = txt.partition(" ")
+    cmd = cmd.split("@")[0].lower()
+    if not autorizado(chat, user):
+        if tipo == "private":
+            enviar(chat, "🔒 Este bot é privado.")
+        return
+    if admin_cmd(cmd, arg, chat, user): return
+    ass, estado, caps = ler(F_ASSIN), ler(F_ESTADO), ler(F_CAPS)
+    if cmd in ("/start", "/menu", "/help"):
+        if tipo == "private":
+            enviar_menu(chat, MENU_TXT, MENU_KB)
+        else:  # em grupo: leva a pessoa para o privado, onde o menu é só dela
+            enviar_menu(chat, "🐨 <b>Koala Alerta</b>\nPara ver o status e escolher seus países, abra o menu no privado (só você vê).",
+                        teclado([[btn("📲 Abrir meu menu", url=f"https://t.me/{BOT_USER}?start=menu")]]))
+    elif cmd == "/id":
+        enviar(chat, f"ID deste chat: <code>{chat}</code>\nSeu ID: <code>{user}</code>")
+    elif cmd == "/lista":
+        enviar(chat, msg_lista(estado, caps))
+    elif cmd == "/pais":
+        p = achar_pais(arg.split("@")[0], estado.keys()) if estado else None
+        if not p:
+            enviar(chat, "País não encontrado. Use /lista para ver os nomes.")
+        else:
+            ass.setdefault(chat, [])
+            if p not in ass[chat]: ass[chat].append(p)
+            gravar(F_ASSIN, ass)
+            enviar(chat, "✅ Pronto, vou avisar quando abrir.\n\n" + bloco_pais(p, estado.get(p, "?"), caps.get(p)))
+    elif cmd == "/status":
+        enviar(chat, msg_status(ass.get(chat, []), estado, caps))
+    elif cmd == "/parar":
+        ass.pop(chat, None); gravar(F_ASSIN, ass)
+        enviar(chat, "🛑 Alertas cancelados.")
+
+
 def comandos():
+    global BOT_USER
+    me = api("getMe").get("result", {})
+    if me.get("username"): BOT_USER = me["username"]
+    api("setMyCommands", commands=[
+        {"command": "menu", "description": "Abrir o menu"},
+        {"command": "status", "description": "Ver meus países"},
+        {"command": "lista", "description": "Status de todos os países"},
+        {"command": "parar", "description": "Cancelar alertas"}])
     offset = 0
     while True:
         try:
@@ -188,38 +443,11 @@ def comandos():
             print("getUpdates:", e); time.sleep(5); continue
         for u in r.get("result", []):
             offset = u["update_id"] + 1
-            m = u.get("message") or {}
-            txt = (m.get("text") or "").strip()
-            chat = str(m.get("chat", {}).get("id", ""))
-            if not txt or not chat: continue
-            user = str(m.get("from", {}).get("id", ""))
-            cmd, _, arg = txt.partition(" ")
-            cmd = cmd.split("@")[0].lower()
-            if not autorizado(chat, user):
-                if m.get("chat", {}).get("type") == "private":
-                    enviar(chat, "🔒 Este bot é privado.")
-                continue
-            ass, estado, caps = ler(F_ASSIN), ler(F_ESTADO), ler(F_CAPS)
-            if cmd in ("/start", "/help"):
-                enviar(chat, AJUDA)
-            elif cmd == "/id":
-                enviar(chat, f"ID deste chat: <code>{chat}</code>\nSeu ID: <code>{user}</code>")
-            elif cmd == "/lista":
-                enviar(chat, msg_lista(estado, caps))
-            elif cmd == "/pais":
-                p = achar_pais(arg, estado.keys()) if estado else None
-                if not p:
-                    enviar(chat, "País não encontrado. Use /lista para ver os nomes.")
-                else:
-                    ass.setdefault(chat, [])
-                    if p not in ass[chat]: ass[chat].append(p)
-                    gravar(F_ASSIN, ass)
-                    enviar(chat, "✅ Pronto, vou avisar quando abrir.\n\n" + bloco_pais(p, estado.get(p, "?"), caps.get(p)))
-            elif cmd == "/status":
-                enviar(chat, msg_status(ass.get(chat, []), estado, caps))
-            elif cmd == "/parar":
-                ass.pop(chat, None); gravar(F_ASSIN, ass)
-                enviar(chat, "🛑 Alertas cancelados.")
+            try:
+                if u.get("callback_query"): callback(u["callback_query"])
+                elif u.get("message"): mensagem(u["message"])
+            except Exception as e:
+                print("erro ao tratar update:", e)
 
 
 def monitorar():
@@ -249,4 +477,5 @@ def monitorar():
 if __name__ == "__main__":
     print("Bot WHV iniciado.")
     threading.Thread(target=comandos, daemon=True).start()
+    threading.Thread(target=vigiar_acessos, daemon=True).start()
     monitorar()
