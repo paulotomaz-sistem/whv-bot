@@ -4,4 +4,5 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 ENV DATA_DIR=/data
+ENV PYTHONUNBUFFERED=1
 CMD ["python", "whv_bot.py"]

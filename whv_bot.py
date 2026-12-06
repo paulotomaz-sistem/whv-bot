@@ -647,7 +647,11 @@ def mensagem(m):
 def comandos():
     global BOT_USER
     me = api("getMe").get("result", {})
-    if me.get("username"): BOT_USER = me["username"]
+    if me.get("username"):
+        BOT_USER = me["username"]
+        print(f"Conectado como @{BOT_USER} (modo {MODO})", flush=True)
+    else:
+        print("ERRO: token inválido ou ausente (getMe falhou). Confira TELEGRAM_BOT_TOKEN.", flush=True)
     api("setMyCommands", commands=[
         {"command": "menu", "description": "Abrir o menu"},
         {"command": "status", "description": "Ver meus países"},
@@ -660,6 +664,8 @@ def comandos():
                     "allowed_updates": json.dumps(["message", "callback_query", "chat_join_request"])}, timeout=40).json()
         except Exception as e:
             print("getUpdates:", e); time.sleep(5); continue
+        if not r.get("ok"):
+            print("getUpdates erro:", r, flush=True); time.sleep(5); continue
         for u in r.get("result", []):
             offset = u["update_id"] + 1
             try:
