@@ -32,7 +32,18 @@ ALLOWED_USERS = {x.strip() for x in os.getenv("ALLOWED_USERS", "").split(",") if
 
 ADMINS = {x.strip() for x in os.getenv("ADMINS", "").split(",") if x.strip()}
 GRUPO_ID = os.getenv("GRUPO_ID", "").strip()   # grupo pago (o bot precisa ser admin para remover quem expirou)
+F_PEND = os.path.join(DATA_DIR, "pendentes.json")   # {user_id: nome} pedidos de entrada aguardando
 F_ACESSOS = os.path.join(DATA_DIR, "acessos.json")  # {user_id: {"ate": "YYYY-MM-DD"|None, "nome": str}}
+
+# MODO=vip (padrão): bot fechado, com aprovação e validade.
+# MODO=gratis: aberto a todos, limitado, e divulga o VIP.
+MODO = os.getenv("MODO", "vip").strip().lower()
+GRATIS = MODO == "gratis"
+LIMITE_PAISES = int(os.getenv("LIMITE_PAISES", "1"))   # países por pessoa no grátis
+PROMO_MIN = int(os.getenv("PROMO_MIN", "10"))          # intervalo da divulgação do VIP (minutos)
+VIP_LINK = os.getenv("VIP_LINK", "").strip()           # ex.: https://t.me/koalavip_bot
+CONTATO = os.getenv("CONTATO", "").strip()             # ex.: https://t.me/seuusuario
+F_USERS = os.path.join(DATA_DIR, "usuarios.json")      # {chat_id: nome} quem iniciou o bot (grátis)
 
 lock = threading.Lock()
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -181,11 +192,46 @@ def acesso_ativo(user, acessos=None):
 
 
 def autorizado(chat, user):
+    if GRATIS: return True
     acessos = ler(F_ACESSOS)
     if not (ALLOWED_CHATS or ALLOWED_USERS or ADMINS or acessos):
         return True  # nada configurado: bot aberto
     return (user in ADMINS or user in ALLOWED_USERS or chat in ALLOWED_CHATS
             or acesso_ativo(user, acessos))
+
+
+def liberar(uid, dias, nome_=""):
+    """Libera (ou renova) o acesso de uid por N dias. Retorna a data de vencimento."""
+    acessos = ler(F_ACESSOS)
+    base = hoje()
+    atual = acessos.get(uid, {}).get("ate")
+    if atual and atual >= base.isoformat():
+        base = datetime.fromisoformat(atual).date()  # renova a partir do vencimento
+    ate = (base + timedelta(days=dias)).isoformat()
+    acessos[uid] = {"ate": ate, "nome": nome_ or acessos.get(uid, {}).get("nome", ""), "avisado": False}
+    gravar(F_ACESSOS, acessos)
+    return ate
+
+
+def pedido_entrada(r):
+    """Alguém pediu para entrar no grupo pelo link com aprovação."""
+    chat = str(r.get("chat", {}).get("id", ""))
+    if not GRUPO_ID or chat != GRUPO_ID: return
+    u = r.get("from", {})
+    uid = str(u.get("id", ""))
+    nome_ = " ".join(x for x in (u.get("first_name"), u.get("last_name")) if x) or uid
+    arroba = f"@{u['username']}" if u.get("username") else "sem @"
+    if uid in ADMINS or uid in ALLOWED_USERS or acesso_ativo(uid):
+        api("approveChatJoinRequest", chat_id=GRUPO_ID, user_id=int(uid))
+        enviar(uid, "✅ Você já tem acesso. Bem-vindo ao grupo!")
+        return
+    pend = ler(F_PEND); pend[uid] = nome_; gravar(F_PEND, pend)
+    kb = teclado([[btn("✅ 30 dias", f"ap:{uid}:30"), btn("✅ 90 dias", f"ap:{uid}:90")],
+                  [btn("❌ Recusar", f"rc:{uid}")]])
+    txt = (f"🙋 <b>Pedido para entrar no grupo</b>\n{esc(nome_)} ({esc(arroba)})\n"
+           f"ID: <code>{uid}</code>")
+    for a in ADMINS:
+        enviar_menu(a, txt, kb)
 
 
 def admin_cmd(cmd, arg, chat, user):
@@ -209,13 +255,7 @@ def admin_cmd(cmd, arg, chat, user):
     uid = partes[0]
     if cmd == "/liberar":
         dias = int(partes[1]) if len(partes) > 1 and partes[1].isdigit() else 30
-        base = hoje()
-        atual = acessos.get(uid, {}).get("ate")
-        if atual and atual >= base.isoformat():
-            base = datetime.fromisoformat(atual).date()  # renova a partir do vencimento
-        ate = (base + timedelta(days=dias)).isoformat()
-        acessos[uid] = {"ate": ate, "nome": acessos.get(uid, {}).get("nome", ""), "avisado": False}
-        gravar(F_ACESSOS, acessos)
+        ate = liberar(uid, dias)
         enviar(chat, f"✅ Acesso de <code>{uid}</code> liberado até <b>{ate}</b>.")
         enviar(uid, f"✅ Seu acesso ao Koala Alerta está ativo até <b>{ate}</b>.\nMande /start para abrir o menu.")
     else:
@@ -304,6 +344,43 @@ MENU_KB = teclado([
 ])
 VOLTAR = [btn("🏠 Menu", "m")]
 
+PROMO_TXT = ("💎 <b>Koala VIP</b>\n"
+             "Alertas de todos os países, grupo VIP e os documentos e o passo a passo "
+             "do cadastro enviados no seu privado.\n\n"
+             "💰 <b>Planos</b>\n"
+             "• R$ 15 – 30 dias\n• R$ 80 – 6 meses\n• R$ 150 – 1 ano\n\n"
+             "Toque abaixo para assinar.")
+LIMITE_TXT = (f"🔒 No plano grátis você acompanha {LIMITE_PAISES} país.\n\n" + PROMO_TXT)
+
+
+def kb_promo():
+    linhas = []
+    if VIP_LINK: linhas.append([btn("💎 Assinar o VIP", url=VIP_LINK)])
+    if CONTATO: linhas.append([btn("💬 Falar com o admin", url=CONTATO)])
+    return teclado(linhas)
+
+
+if GRATIS and VIP_LINK:
+    MENU_KB["inline_keyboard"].append([btn("💎 Quero o VIP", url=VIP_LINK)])
+
+
+def promover():
+    """Grátis: manda a divulgação do VIP no privado de quem iniciou o bot."""
+    while True:
+        time.sleep(PROMO_MIN * 60)
+        try:
+            users = ler(F_USERS)
+            mudou = False
+            for uid in list(users):
+                r = api("sendMessage", chat_id=uid, text=PROMO_TXT, parse_mode="HTML",
+                        disable_web_page_preview=True, reply_markup=kb_promo())
+                if not r.get("ok") and r.get("error_code") == 403:  # bloqueou o bot
+                    users.pop(uid); mudou = True
+                time.sleep(0.05)
+            if mudou: gravar(F_USERS, users)
+        except Exception as e:
+            print("promover:", e)
+
 
 def tela_paises(estado, seguindo, pag):
     nomes = sorted(estado.keys(), key=lambda p: unicodedata.normalize('NFD', nome(p)).lower())
@@ -372,6 +449,8 @@ def callback(q):
         p = dado[2:]
         if p in seguindo:
             seguindo.remove(p); aviso = f"🔕 Parou de acompanhar {nome(p)}"
+        elif GRATIS and len(seguindo) >= LIMITE_PAISES:
+            aviso = f"🔒 O plano grátis acompanha {LIMITE_PAISES} país. Assine o VIP para mais."
         else:
             seguindo.append(p); aviso = f"🔔 Vou avisar quando {nome(p)} abrir"
         if seguindo: ass[chat] = seguindo
@@ -379,6 +458,29 @@ def callback(q):
         gravar(F_ASSIN, ass)
         txt, kb = tela_pais(p, estado, caps, seguindo)
         editar(chat, mid, txt, kb)
+    elif dado.startswith(("ap:", "rc:")):
+        if user not in ADMINS:
+            aviso = "⛔ Só administradores."
+        else:
+            partes = dado.split(":")
+            uid = partes[1]
+            pend = ler(F_PEND)
+            nome_ = pend.pop(uid, uid)
+            if dado.startswith("ap:"):
+                r = api("approveChatJoinRequest", chat_id=GRUPO_ID, user_id=int(uid))
+                if r.get("ok"):
+                    ate = liberar(uid, int(partes[2]), nome_)
+                    gravar(F_PEND, pend)
+                    editar(chat, mid, f"✅ <b>{esc(nome_)}</b> aprovado até <b>{ate}</b>.", teclado([]))
+                    enviar(uid, f"✅ Pedido aprovado! Seu acesso ao Koala Alerta vai até <b>{ate}</b>.\n"
+                                "Mande /start para abrir o menu.")
+                else:
+                    editar(chat, mid, f"⚠️ Não consegui aprovar {esc(nome_)}: {esc(r.get('description', 'pedido já tratado ou expirado'))}", teclado([]))
+            else:
+                r = api("declineChatJoinRequest", chat_id=GRUPO_ID, user_id=int(uid))
+                gravar(F_PEND, pend)
+                editar(chat, mid, f"❌ Pedido de <b>{esc(nome_)}</b> recusado." if r.get("ok")
+                       else f"⚠️ {esc(r.get('description', 'pedido já tratado'))}", teclado([]))
     elif dado == "stop":
         ass.pop(chat, None); gravar(F_ASSIN, ass)
         aviso = "🛑 Alertas cancelados"
@@ -394,6 +496,11 @@ def mensagem(m):
     user = str(m.get("from", {}).get("id", ""))
     cmd, _, arg = txt.partition(" ")
     cmd = cmd.split("@")[0].lower()
+    if GRATIS and tipo == "private":
+        us = ler(F_USERS)
+        if chat not in us:
+            us[chat] = m.get("from", {}).get("first_name", "")
+            gravar(F_USERS, us)
     if not autorizado(chat, user):
         if tipo == "private":
             enviar(chat, "🔒 Este bot é privado.")
@@ -414,6 +521,8 @@ def mensagem(m):
         p = achar_pais(arg.split("@")[0], estado.keys()) if estado else None
         if not p:
             enviar(chat, "País não encontrado. Use /lista para ver os nomes.")
+        elif GRATIS and p not in ass.get(chat, []) and len(ass.get(chat, [])) >= LIMITE_PAISES:
+            enviar_menu(chat, LIMITE_TXT, kb_promo())
         else:
             ass.setdefault(chat, [])
             if p not in ass[chat]: ass[chat].append(p)
@@ -438,13 +547,15 @@ def comandos():
     offset = 0
     while True:
         try:
-            r = requests.get(f"{API}/getUpdates", params={"offset": offset, "timeout": 30}, timeout=40).json()
+            r = requests.get(f"{API}/getUpdates", params={"offset": offset, "timeout": 30,
+                    "allowed_updates": json.dumps(["message", "callback_query", "chat_join_request"])}, timeout=40).json()
         except Exception as e:
             print("getUpdates:", e); time.sleep(5); continue
         for u in r.get("result", []):
             offset = u["update_id"] + 1
             try:
                 if u.get("callback_query"): callback(u["callback_query"])
+                elif u.get("chat_join_request"): pedido_entrada(u["chat_join_request"])
                 elif u.get("message"): mensagem(u["message"])
             except Exception as e:
                 print("erro ao tratar update:", e)
@@ -475,7 +586,10 @@ def monitorar():
 
 
 if __name__ == "__main__":
-    print("Bot WHV iniciado.")
+    print(f"Bot WHV iniciado (modo {MODO}).")
     threading.Thread(target=comandos, daemon=True).start()
-    threading.Thread(target=vigiar_acessos, daemon=True).start()
+    if GRATIS:
+        threading.Thread(target=promover, daemon=True).start()
+    else:
+        threading.Thread(target=vigiar_acessos, daemon=True).start()
     monitorar()
