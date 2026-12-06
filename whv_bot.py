@@ -22,6 +22,7 @@ F_ESTADO = os.path.join(DATA_DIR, "estado.json")
 F_ASSIN = os.path.join(DATA_DIR, "assinantes.json")   # {chat_id: [paises]}
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; WHVWatcher/1.0)"}
 lock = threading.Lock()
+os.makedirs(DATA_DIR, exist_ok=True)
 
 
 def limpar(t): return t.replace("\u200b", "").replace("\xa0", " ").strip()
