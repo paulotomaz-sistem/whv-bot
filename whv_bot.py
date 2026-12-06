@@ -43,6 +43,10 @@ LIMITE_PAISES = int(os.getenv("LIMITE_PAISES", "1"))   # países por pessoa no g
 PROMO_MIN = int(os.getenv("PROMO_MIN", "10"))          # intervalo da divulgação do VIP (minutos)
 VIP_LINK = os.getenv("VIP_LINK", "").strip()           # ex.: https://t.me/koalavip_bot
 CONTATO = os.getenv("CONTATO", "").strip()             # ex.: https://t.me/seuusuario
+PIX_CHAVE = os.getenv("PIX_CHAVE", "").strip()         # chave Pix mostrada no VIP
+PIX_NOME = os.getenv("PIX_NOME", "").strip()           # nome do recebedor (opcional)
+DOCS_DIR = os.getenv("DOCS_DIR", "docs")               # pasta com os documentos enviados ao VIP
+F_PAG = os.path.join(DATA_DIR, "pagamentos.json")      # {user_id: nome} comprovantes aguardando
 F_USERS = os.path.join(DATA_DIR, "usuarios.json")      # {chat_id: nome} quem iniciou o bot (grátis)
 
 lock = threading.Lock()
@@ -226,8 +230,8 @@ def pedido_entrada(r):
         enviar(uid, "✅ Você já tem acesso. Bem-vindo ao grupo!")
         return
     pend = ler(F_PEND); pend[uid] = nome_; gravar(F_PEND, pend)
-    kb = teclado([[btn("✅ 30 dias", f"ap:{uid}:30"), btn("✅ 90 dias", f"ap:{uid}:90")],
-                  [btn("❌ Recusar", f"rc:{uid}")]])
+    kb = teclado([[btn("✅ 30 dias", f"ap:{uid}:30"), btn("✅ 6 meses", f"ap:{uid}:180")],
+                  [btn("✅ 1 ano", f"ap:{uid}:365"), btn("❌ Recusar", f"rc:{uid}")]])
     txt = (f"🙋 <b>Pedido para entrar no grupo</b>\n{esc(nome_)} ({esc(arroba)})\n"
            f"ID: <code>{uid}</code>")
     for a in ADMINS:
@@ -382,6 +386,87 @@ def promover():
             print("promover:", e)
 
 
+# ---------- VIP: venda por Pix, comprovante e documentos ----------
+PLANOS_TXT = ("💎 <b>Koala VIP</b>\n\n💰 <b>Planos</b>\n"
+              "• R$ 15 – 30 dias\n• R$ 80 – 6 meses\n• R$ 150 – 1 ano")
+BOAS = ("🎉 <b>Bem-vindo ao Koala VIP!</b>\n"
+        "Vou te mandar os documentos e o passo a passo do cadastro.\n"
+        "Para escolher seus países, mande /start.")
+
+if not GRATIS:
+    MENU_KB["inline_keyboard"].append([btn("📄 Documentos", "docs")])
+
+
+def tela_planos(chat):
+    if PIX_CHAVE:
+        pix = f"<b>Pix:</b> <code>{esc(PIX_CHAVE)}</code>" + (f"\n{esc(PIX_NOME)}" if PIX_NOME else "")
+    else:
+        pix = "Chame o administrador para receber a chave Pix."
+    txt = (PLANOS_TXT + "\n\n" + pix +
+           "\n\n📎 Depois de pagar, envie aqui o <b>comprovante (foto ou PDF)</b>. "
+           "O acesso é liberado após a confirmação.")
+    kb = teclado([[btn("💬 Falar com o admin", url=CONTATO)]] if CONTATO else [])
+    enviar_menu(chat, txt, kb)
+
+
+def enviar_arquivo(chat, caminho):
+    try:
+        with open(caminho, "rb") as fh:
+            requests.post(f"{API}/sendDocument", data={"chat_id": chat},
+                          files={"document": fh}, timeout=60)
+    except Exception as e:
+        print("enviar_arquivo:", e)
+
+
+def enviar_docs(chat):
+    arqs = sorted(f for f in os.listdir(DOCS_DIR) if not f.startswith(".")) if os.path.isdir(DOCS_DIR) else []
+    if not arqs:
+        enviar(chat, "📄 Os documentos serão enviados em breve."); return
+    for f in arqs:
+        enviar_arquivo(chat, os.path.join(DOCS_DIR, f))
+
+
+def comprovante(m):
+    """Cliente mandou foto/PDF no privado: encaminha aos admins com botões."""
+    u = m.get("from", {})
+    uid = str(u.get("id", ""))
+    if uid in ADMINS: return
+    nome_ = " ".join(x for x in (u.get("first_name"), u.get("last_name")) if x) or uid
+    arroba = f"@{u['username']}" if u.get("username") else "sem @"
+    pg = ler(F_PAG); pg[uid] = nome_; gravar(F_PAG, pg)
+    kb = teclado([[btn("✅ 30 dias", f"pg:{uid}:30"), btn("✅ 6 meses", f"pg:{uid}:180")],
+                  [btn("✅ 1 ano", f"pg:{uid}:365"), btn("❌ Recusar", f"pr:{uid}")]])
+    cap = (f"💸 <b>Comprovante recebido</b>\n{esc(nome_)} ({esc(arroba)})\nID: <code>{uid}</code>\n"
+           "Confira no app do banco se o valor caiu antes de aprovar.")
+    for a in ADMINS:
+        api("copyMessage", chat_id=a, from_chat_id=m["chat"]["id"], message_id=m["message_id"],
+            caption=cap, parse_mode="HTML", reply_markup=kb)
+    enviar(uid, "✅ Comprovante recebido! Assim que for confirmado, seu acesso é liberado por aqui.")
+
+
+def aprovar_pagamento(uid, dias, nome_, admin_chat):
+    ate = liberar(uid, dias, nome_)
+    link, ja_no_grupo = None, False
+    if GRUPO_ID:
+        st = api("getChatMember", chat_id=GRUPO_ID, user_id=int(uid)).get("result", {}).get("status")
+        if st in ("member", "administrator", "creator"):
+            ja_no_grupo = True
+        else:
+            r = api("createChatInviteLink", chat_id=GRUPO_ID, member_limit=1,
+                    expire_date=int(time.time()) + 86400, name=f"VIP {uid}")
+            link = r.get("result", {}).get("invite_link")
+    txt = f"✅ <b>Pagamento confirmado!</b>\nSeu acesso ao Koala VIP vai até <b>{ate}</b>."
+    if link:
+        txt += f"\n\n👉 Entre no grupo VIP (link de uso único, vale 24h):\n{link}"
+    enviar(uid, txt)
+    enviar(uid, BOAS)
+    enviar_docs(uid)
+    res = f"✅ <b>{esc(nome_)}</b> liberado até <b>{ate}</b>."
+    if GRUPO_ID and not link and not ja_no_grupo:
+        res += "\n⚠️ Não consegui gerar o link do grupo. O bot é admin com permissão de convidar?"
+    enviar(admin_chat, res)
+
+
 def tela_paises(estado, seguindo, pag):
     nomes = sorted(estado.keys(), key=lambda p: unicodedata.normalize('NFD', nome(p)).lower())
     total = max(1, -(-len(nomes) // POR_PAGINA))
@@ -458,6 +543,27 @@ def callback(q):
         gravar(F_ASSIN, ass)
         txt, kb = tela_pais(p, estado, caps, seguindo)
         editar(chat, mid, txt, kb)
+    elif dado == "docs":
+        aviso = "📄 Enviando seus documentos"
+        enviar_docs(chat)
+    elif dado.startswith(("pg:", "pr:")):
+        if user not in ADMINS:
+            aviso = "⛔ Só administradores."
+        else:
+            partes = dado.split(":")
+            uid = partes[1]
+            api("editMessageReplyMarkup", chat_id=chat, message_id=mid, reply_markup=teclado([]))
+            pg = ler(F_PAG)
+            if uid not in pg:
+                enviar(chat, f"⚠️ O pedido de <code>{uid}</code> já foi tratado.")
+            else:
+                nome_ = pg.pop(uid); gravar(F_PAG, pg)
+                if dado.startswith("pg:"):
+                    aprovar_pagamento(uid, int(partes[2]), nome_, chat)
+                else:
+                    enviar(uid, "❌ Não consegui confirmar seu pagamento. Fale com o administrador."
+                           + (f"\n{CONTATO}" if CONTATO else ""))
+                    enviar(chat, f"❌ Comprovante de <b>{esc(nome_)}</b> recusado.")
     elif dado.startswith(("ap:", "rc:")):
         if user not in ADMINS:
             aviso = "⛔ Só administradores."
@@ -489,6 +595,9 @@ def callback(q):
 
 
 def mensagem(m):
+    if (not GRATIS and m.get("chat", {}).get("type") == "private"
+            and (m.get("photo") or m.get("document"))):
+        comprovante(m); return
     txt = (m.get("text") or "").strip()
     chat = str(m.get("chat", {}).get("id", ""))
     if not txt or not chat: return
@@ -503,7 +612,7 @@ def mensagem(m):
             gravar(F_USERS, us)
     if not autorizado(chat, user):
         if tipo == "private":
-            enviar(chat, "🔒 Este bot é privado.")
+            tela_planos(chat)
         return
     if admin_cmd(cmd, arg, chat, user): return
     ass, estado, caps = ler(F_ASSIN), ler(F_ESTADO), ler(F_CAPS)
